@@ -2,56 +2,74 @@ package mandelbrot
 
 import scala.annotation.tailrec
 
-final case class Complex(re: Double, im: Double)
+final case class Complex[+A](re: A, im: A):
+  def map[B](f: A => B): Complex[B] = Complex(f(re), f(im))
 
-final case class Bounds(xMin: Double, xMax: Double, yMin: Double, yMax: Double):
-  def width: Double = xMax - xMin
-  def height: Double = yMax - yMin
-  def valid: Boolean =
-    List(xMin, xMax, yMin, yMax, width, height).forall(_.isFinite) && width > 0 && height > 0
-  /** Keep each pixel step at least eight Double spacings apart, with a unit-scale floor
-    * because the fractal recurrence itself also operates at that scale.
-    */
+/** Decimal bounds preserve navigation/history precision even while rendering with Double. */
+final case class Bounds(xMin: BigDecimal, xMax: BigDecimal, yMin: BigDecimal, yMax: BigDecimal):
+  import DecimalMath.{add, subtract, multiply, divide}
+  def width: BigDecimal = subtract(xMax, xMin)
+  def height: BigDecimal = subtract(yMax, yMin)
+  def valid: Boolean = width > 0 && height > 0
   def hasResolution(pixelWidth: Int, pixelHeight: Int): Boolean =
-    def resolved(low: Double, high: Double, pixels: Int): Boolean =
-      val scale = math.abs(low).max(math.abs(high)).max(1.0)
-      val step = (high - low) / pixels
-      pixels > 0 && step.isFinite && step >= 8 * math.ulp(scale)
+    def resolved(low: BigDecimal, high: BigDecimal, pixels: Int): Boolean =
+      val scale = low.abs.max(high.abs).max(BigDecimal(1)).toDouble
+      val spacing = 8 * math.ulp(scale)
+      pixels > 0 && scale.isFinite && scale <= 1e150 && spacing.isFinite &&
+        divide(subtract(high, low), BigDecimal(pixels)) >= BigDecimal(spacing)
     valid && resolved(xMin, xMax, pixelWidth) && resolved(yMin, yMax, pixelHeight)
-  def at(u: Double, v: Double): Complex = Complex(xMin + u * width, yMax - v * height)
+  def at(u: BigDecimal, v: BigDecimal): Complex[BigDecimal] =
+    Complex(add(xMin, multiply(u, width)), subtract(yMax, multiply(v, height)))
+  def at(u: Double, v: Double): Complex[BigDecimal] = at(BigDecimal.decimal(u), BigDecimal.decimal(v))
   def zoomOut: Bounds =
-    Bounds(xMin - width / 2, xMax + width / 2, yMin - height / 2, yMax + height / 2)
-  /** Drag distances as fractions of the viewport; the image follows the mouse. */
-  def pan(du: Double, dv: Double): Bounds =
-    val dx = -du * width
-    val dy = dv * height
-    Bounds(xMin + dx, xMax + dx, yMin + dy, yMax + dy)
-  def zoom(u0: Double, v0: Double, u1: Double, v1: Double): Bounds =
+    Bounds(subtract(xMin, divide(width, BigDecimal(2))), add(xMax, divide(width, BigDecimal(2))),
+      subtract(yMin, divide(height, BigDecimal(2))), add(yMax, divide(height, BigDecimal(2))))
+  def pan(du: BigDecimal, dv: BigDecimal): Bounds =
+    val dx = multiply(-du, width)
+    val dy = multiply(dv, height)
+    Bounds(add(xMin, dx), add(xMax, dx), add(yMin, dy), add(yMax, dy))
+  def pan(du: Double, dv: Double): Bounds = pan(BigDecimal.decimal(du), BigDecimal.decimal(dv))
+  def zoom(u0: BigDecimal, v0: BigDecimal, u1: BigDecimal, v1: BigDecimal): Bounds =
     val a = at(u0.min(u1), v0.max(v1))
     val b = at(u0.max(u1), v0.min(v1))
     Bounds(a.re, b.re, a.im, b.im)
+  def zoom(u0: Double, v0: Double, u1: Double, v1: Double): Bounds =
+    zoom(BigDecimal.decimal(u0), BigDecimal.decimal(v0), BigDecimal.decimal(u1), BigDecimal.decimal(v1))
 
 object Bounds:
-  val mandelbrot: Bounds = Bounds(-2.5, 1.0, -1.5, 1.5)
-  val julia: Bounds = Bounds(-2, 2, -2, 2)
+  val mandelbrot: Bounds = Bounds(BigDecimal("-2.5"), BigDecimal(1), BigDecimal("-1.5"), BigDecimal("1.5"))
+  val julia: Bounds = Bounds(BigDecimal(-2), BigDecimal(2), BigDecimal(-2), BigDecimal(2))
 
-enum Fractal:
+enum Fractal[+A]:
   case Mandelbrot
-  case Julia(c: Complex)
+  case Julia(c: Complex[A])
+
+  def map[B](f: A => B): Fractal[B] = this match
+    case Mandelbrot => Mandelbrot
+    case Julia(c) => Julia(c.map(f))
 
 object FractalMath:
-  /** None means no escape was observed within the iteration budget. */
-  def escape(z: Complex, c: Complex, limit: Int, radiusSquared: Double = 4): Option[Int] =
+  def escape[A](z: Complex[A], c: Complex[A], limit: Int)(using r: Real[A]): Option[Int] =
+    escape(z, c, limit, r.fromInt(4))
+
+  /** One recurrence implementation for both arithmetic backends. */
+  def escape[A](z: Complex[A], c: Complex[A], limit: Int, radiusSquared: A)(using r: Real[A]): Option[Int] =
+    val two = r.fromInt(2)
     @tailrec
-    def loop(re: Double, im: Double, n: Int): Option[Int] =
-      if re * re + im * im > radiusSquared then Some(n)
+    def loop(re: A, im: A, n: Int): Option[Int] =
+      val rr = r.multiply(re, re)
+      val ii = r.multiply(im, im)
+      if r.compare(r.add(rr, ii), radiusSquared) > 0 then Some(n)
       else if n >= limit then None
-      else loop(re * re - im * im + c.re, 2 * re * im + c.im, n + 1)
+      else loop(r.add(r.subtract(rr, ii), c.re), r.add(r.multiply(two, r.multiply(re, im)), c.im), n + 1)
     loop(z.re, z.im, 0)
 
-  def iterations(point: Complex, fractal: Fractal, limit: Int): Option[Int] = fractal match
-    case Fractal.Mandelbrot => escape(Complex(0, 0), point, limit)
-    case Fractal.Julia(c) => escape(point, c, limit, 4.0.max(c.re * c.re + c.im * c.im))
+  def iterations[A](point: Complex[A], fractal: Fractal[A], limit: Int)(using r: Real[A]): Option[Int] = fractal match
+    case Fractal.Mandelbrot => escape(Complex(r.fromInt(0), r.fromInt(0)), point, limit)
+    case Fractal.Julia(c) =>
+      val magnitude = r.add(r.multiply(c.re, c.re), r.multiply(c.im, c.im))
+      val four = r.fromInt(4)
+      escape(point, c, limit, if r.compare(magnitude, four) > 0 then magnitude else four)
 
   def color(escaped: Option[Int]): Int = escaped match
     case None => 0xff000000
@@ -60,12 +78,16 @@ object FractalMath:
 final case class Viewport(x: Int, y: Int, width: Int, height: Int):
   def contains(px: Int, py: Int): Boolean =
     px >= x && py >= y && px < x + width && py < y + height
-  def normalized(px: Int, py: Int): (Double, Double) =
-    (((px - x).toDouble / width).max(0).min(1), ((py - y).toDouble / height).max(0).min(1))
+  def normalized(px: Int, py: Int): (BigDecimal, BigDecimal) =
+    (DecimalMath.ratio((px - x).max(0).min(width), width), DecimalMath.ratio((py - y).max(0).min(height), height))
 
 object Viewport:
   def fit(panelWidth: Int, panelHeight: Int, bounds: Bounds): Viewport =
-    val scale = (panelWidth.max(1) / bounds.width).min(panelHeight.max(1) / bounds.height)
-    val w = (bounds.width * scale).toInt.max(1).min(panelWidth.max(1))
-    val h = (bounds.height * scale).toInt.max(1).min(panelHeight.max(1))
+    val pw = panelWidth.max(1)
+    val ph = panelHeight.max(1)
+    // Only the dimensionless aspect ratio is converted for screen geometry.
+    val ratio = DecimalMath.divide(bounds.width, bounds.height).toDouble
+    val (w, h) =
+      if ratio >= pw.toDouble / ph then (pw, (pw / ratio).toInt.max(1).min(ph))
+      else ((ph * ratio).toInt.max(1).min(pw), ph)
     Viewport((panelWidth - w) / 2, (panelHeight - h) / 2, w, h)

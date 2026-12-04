@@ -6,14 +6,31 @@ import cats.syntax.all.*
 import java.awt.image.BufferedImage
 
 object Renderer:
-  def render(bounds: Bounds, fractal: Fractal, limit: Int, width: Int, height: Int): IO[BufferedImage] =
-    val workers = Runtime.getRuntime.availableProcessors().max(1).min(8)
-    // Independent immutable rows; cancellation and fairness between rows.
-    (0 until height).toList.parTraverseN(workers) { y =>
+  val parallelism: Int = (Runtime.getRuntime.availableProcessors() - 2).max(1)
+
+  def render(bounds: Bounds, fractal: Fractal[BigDecimal], limit: Int, width: Int, height: Int,
+      minimum: Precision = Precision.DoublePrecision): IO[BufferedImage] =
+    Precision.select(bounds, width, height, limit, minimum) match
+      case Precision.DoublePrecision => renderWith[Double](bounds, fractal, limit, width, height)
+      case Precision.DecimalPrecision(digits) =>
+        given Real[BigDecimal] = Real.decimal(digits)
+        renderWith[BigDecimal](bounds, fractal, limit, width, height)
+
+  private def renderWith[A](bounds: Bounds, fractal: Fractal[BigDecimal], limit: Int, width: Int, height: Int)
+      (using r: Real[A]): IO[BufferedImage] =
+    val xMin = r.fromDecimal(bounds.xMin)
+    val yMax = r.fromDecimal(bounds.yMax)
+    val spanX = r.fromDecimal(bounds.width)
+    val spanY = r.fromDecimal(bounds.height)
+    val kind = fractal.map(r.fromDecimal)
+    val xs = Vector.tabulate(width) { x =>
+      r.add(xMin, r.multiply(r.divide(r.fromInt(2 * x + 1), r.fromInt(2 * width)), spanX))
+    }
+    (0 until height).toList.parTraverseN(parallelism) { y =>
       IO.cede *> IO {
+        val imaginary = r.subtract(yMax, r.multiply(r.divide(r.fromInt(2 * y + 1), r.fromInt(2 * height)), spanY))
         Array.tabulate(width) { x =>
-          val point = bounds.at((x + 0.5) / width, (y + 0.5) / height)
-          FractalMath.color(FractalMath.iterations(point, fractal, limit))
+          FractalMath.color(FractalMath.iterations(Complex(xs(x), imaginary), kind, limit))
         }
       }
     }.flatMap { rows =>

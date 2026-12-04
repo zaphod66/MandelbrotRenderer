@@ -6,7 +6,8 @@ import cats.syntax.all.*
 import java.awt.{BasicStroke, BorderLayout, Color, Cursor, Dimension, FlowLayout, Font, Graphics, Graphics2D, Point, Rectangle}
 import java.awt.event.{ComponentAdapter, ComponentEvent, MouseAdapter, MouseEvent, WindowAdapter, WindowEvent}
 import java.awt.image.BufferedImage
-import javax.swing.{JButton, JFrame, JLabel, JOptionPane, JPanel, JTextField, JToggleButton, SwingUtilities, Timer, WindowConstants}
+import javax.swing.{BorderFactory, JButton, JFrame, JLabel, JOptionPane, JPanel, JTextField, JToggleButton, SwingUtilities, Timer, WindowConstants}
+import javax.swing.plaf.basic.BasicToggleButtonUI
 
 /** All mutable UI state is confined to Swing's event dispatch thread. */
 final class FractalPanel(initial: Bounds) extends JPanel:
@@ -61,8 +62,8 @@ final class Explorer(
   private def maxIterations: Int = history.current.maxIterations
   private val backButton = new JButton("Back")
   backButton.setEnabled(false)
-  private var parameter = Complex(0, 0)
-  private var pendingParameter: Option[Complex] = None
+  private var parameter = Complex[BigDecimal](BigDecimal(0), BigDecimal(0))
+  private var pendingParameter: Option[Complex[BigDecimal]] = None
   private var dragStart: Option[Point] = None
   private var panStart: Option[(Point, Bounds, Viewport)] = None
   private val panButton = new JToggleButton("Pan")
@@ -71,11 +72,12 @@ final class Explorer(
   private var disposed = false
   private var navigationNotice: Option[String] = None
 
-  private def hasResolution(bounds: Bounds): Boolean =
-    if !bounds.valid then false
-    else
-      val viewport = Viewport.fit(mainPanel.getWidth, mainPanel.getHeight, bounds)
-      bounds.hasResolution(viewport.width, viewport.height)
+  private def currentPrecision: Precision =
+    val viewport = mainPanel.viewport
+    Precision.select(mainPanel.complexBounds, viewport.width, viewport.height, maxIterations)
+
+  private def updatePrecisionNotice(): Unit =
+    navigationNotice = currentPrecision.notice
 
   private def updatePointer(point: Point): Unit =
     val viewport = mainPanel.viewport
@@ -91,10 +93,10 @@ final class Explorer(
   private def updateJuliaStatus(iterations: Int, rendering: Boolean): Unit =
     val sign = if parameter.im < 0 then "−" else "+"
     val suffix = s"i; $iterations iterations" + (if rendering then " — rendering…" else "")
-    juliaStatus.setText(s"c = ${CoordinateFormat.padded(parameter.re)} $sign ${CoordinateFormat.padded(math.abs(parameter.im))}$suffix")
-    juliaStatus.setToolTipText(s"c = ${parameter.re} $sign ${math.abs(parameter.im)}i")
+    juliaStatus.setText(s"c = ${CoordinateFormat.padded(parameter.re)} $sign ${CoordinateFormat.padded(parameter.im.abs)}$suffix")
+    juliaStatus.setToolTipText(s"c = ${parameter.re} $sign ${parameter.im.abs}i")
 
-  private def submit(panel: FractalPanel, fractal: Fractal, isJulia: Boolean): Unit =
+  private def submit(panel: FractalPanel, fractal: Fractal[BigDecimal], isJulia: Boolean): Unit =
     if !disposed && panel.getWidth > 0 && panel.getHeight > 0 then
       val generation = if isJulia then
         juliaGeneration += 1
@@ -107,8 +109,10 @@ final class Explorer(
       val iterations = maxIterations
       val label = if isJulia then juliaStatus else status
       if isJulia then updateJuliaStatus(iterations, rendering = true)
-      else label.setText("Rendering…")
-      val task = Renderer.render(bounds, fractal, iterations, v.width, v.height).attempt.flatMap { result =>
+      else
+        updatePrecisionNotice()
+        label.setText(navigationNotice.fold("Rendering…")(_ + " Rendering…"))
+      val task = Renderer.render(bounds, fractal, iterations, v.width, v.height, currentPrecision).attempt.flatMap { result =>
         Edt {
           val current = if isJulia then juliaGeneration else mainGeneration
           if !disposed && generation == current then result match
@@ -139,12 +143,11 @@ final class Explorer(
     renderJulia()
 
   private def changeView(next: ViewSettings): Unit =
-    if next.bounds != history.current.bounds && !hasResolution(next.bounds) then
-      navigationNotice = Some("Double precision limit reached. Zoom out or use Back; this view is unchanged.")
-    else
-      navigationNotice = None
+    if next.bounds.valid then
       history = history.moveTo(next)
-    showCurrentView()
+      showCurrentView()
+    else
+      status.setText("Invalid coordinate bounds; this view is unchanged.")
 
   private def navigationHint: String =
     navigationNotice.getOrElse {
@@ -162,15 +165,14 @@ final class Explorer(
     panStart.foreach { (start, bounds, viewport) =>
       val dx = end.x - start.x
       val dy = end.y - start.y
-      val next = bounds.pan(dx.toDouble / viewport.width, dy.toDouble / viewport.height)
-      if hasResolution(next) then
+      val next = bounds.pan(DecimalMath.ratio(dx, viewport.width), DecimalMath.ratio(dy, viewport.height))
+      if next.valid then
         mainPanel.complexBounds = next
         mainPanel.imageOffset = new Point(dx, dy)
         syncFields()
-        mainPanel.repaint()
-      else
-        navigationNotice = Some("Double precision limit reached; cannot pan farther at this zoom.")
+        updatePrecisionNotice()
         status.setText(navigationHint)
+        mainPanel.repaint()
     }
 
   private def syncFields(): Unit =
@@ -187,7 +189,7 @@ final class Explorer(
     }
     fields(4).setText(maxIterations.toString)
 
-  private def readCoordinate(index: Int, original: Double): Option[Double] =
+  private def readCoordinate(index: Int, original: BigDecimal): Option[BigDecimal] =
     CoordinateFormat.parse(fields(index).getText, displayedCoordinates(index), original)
 
   private def applyFields(): Unit =
@@ -274,7 +276,12 @@ final class Explorer(
   )
 
   private def resizeTimer(panel: FractalPanel, isJulia: Boolean): Timer =
-    val timer = new Timer(180, _ => if isJulia then renderJulia() else if panStart.isEmpty then renderMain())
+    val timer = new Timer(180, _ =>
+      if isJulia then renderJulia()
+      else if panStart.isEmpty then
+        renderMain()
+        renderJulia()
+    )
     timer.setRepeats(false)
     panel.addComponentListener(new ComponentAdapter:
       override def componentResized(e: ComponentEvent): Unit =
@@ -305,10 +312,35 @@ final class Explorer(
     val next = mainPanel.complexBounds.zoomOut
     if next.valid then
       changeView(ViewSettings(next, maxIterations))
-    else status.setText("Cannot zoom out further: coordinate range exceeds double precision.")
+    else status.setText("Cannot zoom out further: invalid coordinate range.")
   }
   controls.add(zoomOutButton)
-  panButton.setToolTipText("Toggle left-drag panning; switch off to select a zoom rectangle.")
+  // Explicit styling also works on macOS, where native buttons can ignore background colors.
+  panButton.setUI(new BasicToggleButtonUI())
+  panButton.setContentAreaFilled(false)
+  panButton.setOpaque(true)
+  private val panFont = panButton.getFont
+  private val panBackground = panButton.getBackground
+  private val panForeground = panButton.getForeground
+  private def updatePanAppearance(): Unit =
+    val active = panButton.isSelected
+    panButton.setText(if active then "Pan: ON" else "Pan")
+    panButton.setFont(if active then panFont.deriveFont(Font.BOLD) else panFont)
+    panButton.setBackground(if active then new Color(0x15, 0x58, 0xA6) else panBackground)
+    panButton.setForeground(if active then Color.WHITE else panForeground)
+    panButton.setBorder(BorderFactory.createCompoundBorder(
+      BorderFactory.createLineBorder(if active then new Color(0x08, 0x35, 0x70) else new Color(0x99, 0x99, 0x99), 2),
+      BorderFactory.createEmptyBorder(3, 10, 3, 10)
+    ))
+    panButton.setToolTipText(if active then "Pan mode ON: drag to move the view. Click to return to rectangle zoom."
+      else "Enable Pan mode to move the view by dragging.")
+  // Reserve the active label's space so toggling never shifts the other controls.
+  panButton.setSelected(true)
+  updatePanAppearance()
+  panButton.setPreferredSize(panButton.getPreferredSize)
+  panButton.setSelected(false)
+  updatePanAppearance()
+  panButton.addItemListener(_ => updatePanAppearance())
   panButton.addActionListener { _ =>
     val wasPanning = panStart.nonEmpty
     if wasPanning then changeView(ViewSettings(mainPanel.complexBounds, maxIterations))

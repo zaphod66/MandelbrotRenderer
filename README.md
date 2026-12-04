@@ -29,15 +29,27 @@ sbt run
 - **Show Julia** reopens the Julia window if hidden. Closing the Mandelbrot window exits the application.
 - Resize either window to render at its new resolution. Letterboxing keeps both axes at equal scale.
 
-The pure mathematical core uses double precision and tail recursion. Zooming and manual
-bounds changes stop before pixel spacing falls below an eight-ULP safety margin on either
-axis (using at least unit scale for the recurrence). Rejected changes preserve the current
-view and Back history and show a precision-limit message. This guard accounts for viewport
-resolution; it does not eliminate accumulated rounding errors in long fractal iterations.
-Black pixels mean no escape was observed within the
-iteration budget, rather than a proof of set membership.
+The fractal recurrence and pixel sampling share a `Real[A]` arithmetic interface.
+Rendering defaults to `Double`. When either pixel step becomes smaller than an eight-ULP
+safety margin (with a unit-scale floor), rendering automatically switches to `BigDecimal`
+instead of stopping the zoom. `navigationNotice` identifies BigDecimal mode and its number
+of significant digits, including while rendering. Precision starts at 50 digits and grows
+with zoom depth, viewport resolution, and iteration count. Zooming out, Back, and Reset
+automatically return to Double when its resolution is sufficient again.
+
+Bounds, navigation, history, text input, and Julia parameters retain decimal values throughout;
+they do not pass through Double during deep zooms. Julia inherits the Mandelbrot view's
+precision, so its parameter is not rounded back to Double. Display formatting and tooltips
+continue to work with decimal coordinates. Screen aspect ratios alone use Double.
+
+BigDecimal rendering is slower. The adaptive precision includes guard digits; it is not an
+interval-arithmetic proof against rounding errors in long orbits near the fractal boundary.
+Black pixels mean no escape was observed within the iteration budget, rather than a proof
+of set membership.
 
 Cats Effect manages parallel CPU rendering, cancellation, and application resources.
+Rendering parallelism and the shared compute pool use `max(1, availableProcessors - 2)`.
+Mandelbrot and Julia share this pool, so concurrent rendering uses the same CPU budget.
 Each window has its own rendering worker. Superseded jobs are cancelled between rows;
 generation checks prevent stale images from being displayed. Swing state and painting
 remain confined to the event dispatch thread. Pointer requests are sampled every 120 ms;

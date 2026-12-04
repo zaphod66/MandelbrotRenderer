@@ -13,6 +13,8 @@ object Edt:
 final case class RenderRequest(work: IO[Unit])
 
 object Main extends IOApp.Simple:
+  override protected def computeWorkerThreadCount: Int = Renderer.parallelism
+
   private def worker(queue: Queue[IO, RenderRequest]): Resource[IO, Unit] =
     NonEmptyHotswap.empty[IO, Unit].flatMap { slot =>
       val loop = queue.take.flatMap { request =>
