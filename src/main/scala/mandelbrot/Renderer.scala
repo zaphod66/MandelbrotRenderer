@@ -10,11 +10,14 @@ object Renderer:
 
   def render(bounds: Bounds, fractal: Fractal[BigDecimal], limit: Int, width: Int, height: Int,
       minimum: Precision = Precision.DoublePrecision): IO[BufferedImage] =
-    Precision.select(bounds, width, height, limit, minimum) match
-      case Precision.DoublePrecision => renderWith[Double](bounds, fractal, limit, width, height)
-      case Precision.DecimalPrecision(digits) =>
-        given Real[BigDecimal] = Real.decimal(digits)
-        renderWith[BigDecimal](bounds, fractal, limit, width, height)
+    IO.defer {
+      require(bounds.valid && width > 0 && height > 0 && limit > 0, "Invalid render settings")
+      Precision.select(bounds, width, height, limit, minimum) match
+        case Precision.DoublePrecision => renderWith[Double](bounds, fractal, limit, width, height)
+        case Precision.DecimalPrecision(digits) =>
+          given Real[BigDecimal] = Real.decimal(digits)
+          renderWith[BigDecimal](bounds, fractal, limit, width, height)
+    }
 
   private def renderWith[A](bounds: Bounds, fractal: Fractal[BigDecimal], limit: Int, width: Int, height: Int)
       (using r: Real[A]): IO[BufferedImage] =
@@ -23,20 +26,28 @@ object Renderer:
     val spanX = r.fromDecimal(bounds.width)
     val spanY = r.fromDecimal(bounds.height)
     val kind = fractal.map(r.fromDecimal)
-    val xs = Vector.tabulate(width) { x =>
-      r.add(xMin, r.multiply(r.divide(r.fromInt(2 * x + 1), r.fromInt(2 * width)), spanX))
-    }
-    (0 until height).toList.parTraverseN(parallelism) { y =>
-      IO.cede *> IO {
-        val imaginary = r.subtract(yMax, r.multiply(r.divide(r.fromInt(2 * y + 1), r.fromInt(2 * height)), spanY))
-        Array.tabulate(width) { x =>
-          FractalMath.color(FractalMath.iterations(Complex(xs(x), imaginary), kind, limit))
+    Vector.range(0, width).traverse { x =>
+      val coordinate = IO(r.add(xMin, r.multiply(r.divide(r.fromInt(2 * x + 1), r.fromInt(2 * width)), spanX)))
+      if x % 32 == 0 then IO.cede *> coordinate else coordinate
+    }.flatMap { xs =>
+      (0 until height).toList.parTraverseN(parallelism) { y =>
+        IO {
+          val imaginary = r.subtract(yMax, r.multiply(r.divide(r.fromInt(2 * y + 1), r.fromInt(2 * height)), spanY))
+          (imaginary, new Array[Int](width))
+        }.flatMap { (imaginary, row) =>
+          def pixel(x: Int): IO[Array[Int]] =
+            if x >= width then IO.pure(row)
+            else FractalMath.iterationsIO(Complex(xs(x), imaginary), kind, limit).flatMap { escaped =>
+              IO { row(x) = FractalMath.color(escaped) } *> IO.defer(pixel(x + 1))
+            }
+          pixel(0)
         }
       }
     }.flatMap { rows =>
-      IO {
-        val image = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
-        rows.zipWithIndex.foreach { (row, y) => image.setRGB(0, y, width, 1, row, 0, width) }
-        image
+      IO(new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)).flatMap { image =>
+        rows.zipWithIndex.traverse_ { (row, y) =>
+          val copy = IO(image.setRGB(0, y, width, 1, row, 0, width))
+          if y % 8 == 0 then IO.cede *> copy else copy
+        }.as(image)
       }
     }

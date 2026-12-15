@@ -50,7 +50,11 @@ of set membership.
 Cats Effect manages parallel CPU rendering, cancellation, and application resources.
 Rendering parallelism and the shared compute pool use `max(1, availableProcessors - 2)`.
 Mandelbrot and Julia share this pool, so concurrent rendering uses the same CPU budget.
-Each window has its own rendering worker. Superseded jobs are cancelled between rows;
+Each window has its own rendering worker. CPU work yields between pixels and at most every
+128 fractal iterations within a pixel, allowing timers, new requests, and cancellation to run
+without waiting for a full row. Coordinate setup and image assembly also yield in small batches.
+Render preparation is deferred to the worker rather than performed on Swing's event thread.
+Superseded jobs are cancelled at these yield points;
 generation checks prevent stale images from being displayed. Swing state and painting
 remain confined to the event dispatch thread. Pointer requests are sampled every 120 ms;
 resize requests are debounced by 180 ms.

@@ -1,6 +1,7 @@
 package mandelbrot
 
 import scala.annotation.tailrec
+import cats.effect.IO
 
 final case class Complex[+A](re: A, im: A):
   def map[B](f: A => B): Complex[B] = Complex(f(re), f(im))
@@ -49,20 +50,45 @@ enum Fractal[+A]:
     case Julia(c) => Julia(c.map(f))
 
 object FractalMath:
+  private final case class Orbit[A](re: A, im: A, iteration: Int)
+
   def escape[A](z: Complex[A], c: Complex[A], limit: Int)(using r: Real[A]): Option[Int] =
     escape(z, c, limit, r.fromInt(4))
 
   /** One recurrence implementation for both arithmetic backends. */
   def escape[A](z: Complex[A], c: Complex[A], limit: Int, radiusSquared: A)(using r: Real[A]): Option[Int] =
+    advance(Orbit(z.re, z.im, 0), c, limit, radiusSquared, Int.MaxValue).toOption.flatten
+
+  /** Resume a bounded number of iterations; both the pure and cooperative APIs use this kernel. */
+  private def advance[A](orbit: Orbit[A], c: Complex[A], limit: Int, radiusSquared: A, budget: Int)
+      (using r: Real[A]): Either[Orbit[A], Option[Int]] =
     val two = r.fromInt(2)
     @tailrec
-    def loop(re: A, im: A, n: Int): Option[Int] =
+    def loop(re: A, im: A, n: Int, remaining: Int): Either[Orbit[A], Option[Int]] =
       val rr = r.multiply(re, re)
       val ii = r.multiply(im, im)
-      if r.compare(r.add(rr, ii), radiusSquared) > 0 then Some(n)
-      else if n >= limit then None
-      else loop(r.add(r.subtract(rr, ii), c.re), r.add(r.multiply(two, r.multiply(re, im)), c.im), n + 1)
-    loop(z.re, z.im, 0)
+      if r.compare(r.add(rr, ii), radiusSquared) > 0 then Right(Some(n))
+      else if n >= limit then Right(None)
+      else if remaining <= 0 then Left(Orbit(re, im, n))
+      else loop(r.add(r.subtract(rr, ii), c.re), r.add(r.multiply(two, r.multiply(re, im)), c.im), n + 1, remaining - 1)
+    loop(orbit.re, orbit.im, orbit.iteration, budget)
+
+  /** Yield between pixels and at most every 128 iterations within an expensive pixel. */
+  def iterationsIO[A](point: Complex[A], fractal: Fractal[A], limit: Int)(using r: Real[A]): IO[Option[Int]] =
+    IO.cede *> IO.defer {
+      val (initial, c, radius) = fractal match
+        case Fractal.Mandelbrot => (Orbit(r.fromInt(0), r.fromInt(0), 0), point, r.fromInt(4))
+        case Fractal.Julia(c) =>
+          val magnitude = r.add(r.multiply(c.re, c.re), r.multiply(c.im, c.im))
+          val four = r.fromInt(4)
+          (Orbit(point.re, point.im, 0), c, if r.compare(magnitude, four) > 0 then magnitude else four)
+      def resume(orbit: Orbit[A]): IO[Option[Int]] =
+        IO(advance(orbit, c, limit, radius, 128)).flatMap {
+          case Right(result) => IO.pure(result)
+          case Left(next) => IO.cede *> resume(next)
+        }
+      resume(initial)
+    }
 
   def iterations[A](point: Complex[A], fractal: Fractal[A], limit: Int)(using r: Real[A]): Option[Int] = fractal match
     case Fractal.Mandelbrot => escape(Complex(r.fromInt(0), r.fromInt(0)), point, limit)

@@ -1,8 +1,53 @@
 package mandelbrot
 
 class FractalSuite extends munit.FunSuite:
+  test("BigDecimal rendering lets an asynchronous timer resume within 100 milliseconds") {
+    import cats.effect.{Deferred, IO}
+    import cats.effect.unsafe.IORuntimeBuilder
+    import scala.concurrent.ExecutionContext
+    import scala.concurrent.duration.*
+    import java.util.concurrent.Executors
+    val compute = ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
+    val runtime = IORuntimeBuilder().setCompute(compute, () => compute.shutdown()).build()
+    try
+      val latency = (for
+        _ <- Renderer.render(Bounds.mandelbrot, Fractal.Mandelbrot, 10, 2, 2, Precision.DecimalPrecision(50))
+        ready <- Deferred[IO, Unit]
+        timer <- (for
+          before <- IO.monotonic
+          _ <- ready.complete(())
+          _ <- IO.sleep(50.millis)
+          after <- IO.monotonic
+        yield after - before - 50.millis).start
+        _ <- ready.get
+        render <- Renderer.render(Bounds(-0.101, -0.099, -0.001, 0.001), Fractal.Mandelbrot,
+          100000, 32, 1, Precision.DecimalPrecision(50)).start
+        latency <- timer.joinWithNever.guarantee(render.cancel)
+      yield latency).unsafeRunSync()(runtime)
+      assert(latency < 100.millis, s"Timer resumed ${latency.toMillis} ms late during rendering")
+    finally runtime.shutdown()
+  }
+
   private def decimal(text: String): BigDecimal = DecimalMath.parse(text)
   private def decimalPoint(re: String, im: String = "0"): Complex[BigDecimal] = Complex(decimal(re), decimal(im))
+
+  test("cooperative Double and BigDecimal calculations match pure results across chunk boundaries") {
+    import cats.effect.unsafe.implicits.global
+    val limits = List(1, 127, 128, 129, 255, 256, 257, 1000)
+    val doublePoints = List(Complex[Double](0, 0), Complex[Double](-1, 0), Complex[Double](1, 0), Complex[Double](-0.75, 0.1))
+    doublePoints.foreach { point => limits.foreach { limit =>
+      assertEquals(FractalMath.iterationsIO(point, Fractal.Mandelbrot, limit).unsafeRunSync(),
+        FractalMath.iterations(point, Fractal.Mandelbrot, limit))
+    }}
+    given Real[BigDecimal] = Real.decimal(90)
+    val julia = Fractal.Julia(decimalPoint("0"))
+    val decimalPoints = List(decimalPoint("0"), decimalPoint("1"),
+      decimalPoint("1.0000000000000000000000000000000000000001"))
+    decimalPoints.foreach { point => limits.foreach { limit =>
+      assertEquals(FractalMath.iterationsIO(point, julia, limit).unsafeRunSync(),
+        FractalMath.iterations(point, julia, limit))
+    }}
+  }
 
   test("Double is the default backend; resolution loss promotes to BigDecimal and adds a notice") {
     assertEquals(Precision.select(Bounds.mandelbrot, 800, 600, 100), Precision.DoublePrecision)
